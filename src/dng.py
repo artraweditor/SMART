@@ -2,7 +2,8 @@
 
 Input is deliberately limited to what `ART-cli --raw-preprocess=mosaic` or
 `--raw-preprocess=demosaic` writes: a single-IFD, uncompressed DNG with
-16-bit integer or 32-bit float samples, either one-sample CFA (Bayer) or
+16-bit integer or 32-bit float samples, either one-sample CFA (Bayer or
+X-Trans) or
 three-sample LinearRaw.  Other raw files (compressed, multi-IFD, ...) are not
 supported: convert them first with ART-cli.
 
@@ -35,10 +36,35 @@ class DNGError(Exception):
     pass
 
 
+# Fujifilm's 6x6 X-Trans pattern at its canonical phase (R 0, G 1, B 2): the
+# layout the denoising networks are trained on.
+XTRANS = np.array([
+    [1, 2, 1, 1, 0, 1],
+    [0, 1, 0, 2, 1, 2],
+    [1, 2, 1, 1, 0, 1],
+    [1, 0, 1, 1, 2, 1],
+    [2, 1, 2, 0, 1, 0],
+    [1, 0, 1, 1, 2, 1],
+])
+
+
+def xtrans_offset(cfa):
+    """(dx, dy) at which the 6x6 pattern `cfa` reads as the canonical X-Trans
+    pattern, or None."""
+    p = np.asarray(cfa)
+    if p.shape != (6, 6):
+        return None
+    for dy in range(6):
+        for dx in range(6):
+            if np.array_equal(np.roll(p, (-dy, -dx), axis=(0, 1)), XTRANS):
+                return dx, dy
+    return None
+
+
 @dataclass
 class MosaicDNG:
     levels: np.ndarray       # float32 HxW, 0 = black, 1 = white (may exceed 1)
-    cfa: np.ndarray          # 2x2, 0/1/2 = R/G/B at each position
+    cfa: np.ndarray          # 2x2 (Bayer) or 6x6 (X-Trans), 0/1/2 = R/G/B
     white: float             # raw value that `levels` == 1 stands for
     make: str | None
     model: str | None
@@ -52,6 +78,12 @@ class MosaicDNG:
     opcodes: bytes | None = None   # OpcodeList3 (lens corrections)
 
     kind = 'mosaic'
+
+    @property
+    def model_kind(self):
+        """Which denoising networks read this file: 'mosaic' (Bayer) or
+        'xtrans'."""
+        return 'xtrans' if self.cfa.shape == (6, 6) else 'mosaic'
 
     @property
     def name(self):
@@ -81,6 +113,7 @@ class LinearDNG:
     opcodes: bytes | None = None   # OpcodeList3 (lens corrections)
 
     kind = 'linear'
+    model_kind = 'linear'
 
     @property
     def name(self):
@@ -333,10 +366,9 @@ def read_mosaic_dng(path):
                 '`ART-cli --raw-preprocess=mosaic`')
         dim = _tag(page, 'CFARepeatPatternDim')
         pat = _tag(page, 'CFAPattern')
-        if dim is None or pat is None or tuple(dim) != (2, 2) \
-           or len(pat) != 4:
-            raise DNGError('not a 2x2 Bayer mosaic (X-Trans is not '
-                           'supported by the model)')
+        if dim is None or pat is None or tuple(dim) not in ((2, 2), (6, 6)) \
+           or len(pat) != dim[0] * dim[1]:
+            raise DNGError('not a 2x2 Bayer or a 6x6 X-Trans mosaic')
         planes = _tag(page, 'CFAPlaneColor')
         planes = list(planes) if planes is not None else [0, 1, 2]
         try:
@@ -345,8 +377,10 @@ def read_mosaic_dng(path):
             raise DNGError('invalid CFA pattern') from None
         if set(idx) - {0, 1, 2}:
             raise DNGError('unsupported colour filter: the model reads '
-                           'RGB Bayer only')
-        cfa = np.array(idx).reshape(2, 2)
+                           'RGB mosaics only')
+        cfa = np.array(idx).reshape(dim[0], dim[1])
+        if cfa.shape == (6, 6) and xtrans_offset(cfa) is None:
+            raise DNGError('unsupported 6x6 colour filter: not X-Trans')
         data = page.asarray()
         meta = _metadata(tf, page)
         white = _white(data, page)

@@ -1433,7 +1433,7 @@ class MainFrame(wx.Frame):
         e = self.engine
         if e.options.model_file or tier not in config.DENOISE_MODELS:
             return True
-        kind = e.raw.kind
+        kind = e.raw.model_kind
         name, url, size, sha = config.denoise_models(kind)[tier]
         path = e.conf.get_denoise_model_file(tier, kind)
         ok = ensure_model_file(self, f"The '{tier}' denoising model", name,

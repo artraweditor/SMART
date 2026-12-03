@@ -112,10 +112,10 @@ class DenoiseEngine(BaseEngine):
             try:
                 if self._cancel.is_set():
                     raise denoise.Cancelled()
-                key = opts.runner_key(raw.kind)
+                key = opts.runner_key(raw.model_kind)
                 if self._run_key != key:
                     self._run = None    # free the old network first
-                    self._run = denoise.make_run(opts, raw.kind)
+                    self._run = denoise.make_run(opts, raw.model_kind)
                     self._run_key = key
                 res = denoise.denoise_dng(raw, opts, self._run, check)
                 after = denoise.render_display(

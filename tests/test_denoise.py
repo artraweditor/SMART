@@ -9,10 +9,10 @@ RGGB = np.array([[0, 1], [1, 2]])
 
 
 def write_cfa(path, data, pattern=(0, 1, 1, 2), white=None, orientation=1,
-              neutral=(0.5, 1.0, 0.7), extra=()):
+              neutral=(0.5, 1.0, 0.7), extra=(), dim=(2, 2)):
     h, w = data.shape
     tags = [
-        (33421, 'H', 2, (2, 2)),
+        (33421, 'H', 2, dim),
         (33422, 'B', 4, bytes(pattern)),
         (50706, 'B', 4, (1, 4, 0, 0)),
         (50721, 10, 9, [v for x in np.eye(3).ravel()
@@ -351,3 +351,203 @@ def test_models_for_both_kinds(tmp_path):
     with pytest.raises(denoise.ModelMissing):
         denoise.denoise_dng(lin, denoise.Options(
             model_file=str(tmp_path / 'none.onnx')))
+
+
+# ---------------------------------------------------------------------------
+# X-Trans mosaics
+
+
+def xtrans_pattern(dy=0, dx=0):
+    """The 6x6 X-Trans pattern as a sensor whose origin sits at (dy, dx) of
+    the canonical one reads it."""
+    return np.roll(dng.XTRANS, (-dy, -dx), axis=(0, 1))
+
+
+def same_phase(off, dy, dx):
+    """Whether `off` (as `dng.xtrans_offset` gives it) undoes a pattern
+    read at (dy, dx); the pattern is itself again under a (3, 3) shift."""
+    return ((off[0] + dx) % 3, (off[1] + dy) % 3) == (0, 0) and \
+        (off[0] + dx) % 6 == (off[1] + dy) % 6
+
+
+def read_xtrans(tmp_path, data, dy=0, dx=0, **kw):
+    pat = xtrans_pattern(dy, dx)
+    return dng.read_mosaic_dng(write_cfa(
+        tmp_path / 'x.dng', data, pattern=tuple(pat.ravel().tolist()),
+        dim=(6, 6), **kw))
+
+
+def test_read_xtrans(tmp_path):
+    d = np.arange(12 * 18, dtype=np.uint16).reshape(12, 18) + 100
+    r = read_xtrans(tmp_path, d, 2, 5, white=4095)
+    assert r.cfa.tolist() == xtrans_pattern(2, 5).tolist()
+    assert r.model_kind == 'xtrans' and r.kind == 'mosaic'
+    assert same_phase(dng.xtrans_offset(r.cfa), 2, 5)
+    assert dng.read_mosaic_dng(write_cfa(
+        tmp_path / 'b.dng', d, white=4095)).model_kind == 'mosaic'
+    assert make_linear(np.zeros((8, 8, 3))).model_kind == 'linear'
+
+
+def test_xtrans_active_area_shifts_the_pattern(tmp_path):
+    d = np.ones((40, 50), np.uint16) * 100
+    r = read_xtrans(tmp_path, d, white=4095, extra=[
+        (50829, 'I', 4, (4, 3, 40, 50))])
+    assert r.levels.shape == (36, 47)
+    assert r.cfa.tolist() == xtrans_pattern(4, 3).tolist()
+    assert same_phase(dng.xtrans_offset(r.cfa), 4, 3)
+
+
+def test_rejects_other_6x6_patterns(tmp_path):
+    d = np.ones((12, 12), np.uint16)
+    with pytest.raises(dng.DNGError, match='X-Trans'):
+        dng.read_mosaic_dng(write_cfa(tmp_path / 'q.dng', d, dim=(6, 6),
+                                      pattern=(0, 1, 1, 2) * 9))
+    with pytest.raises(dng.DNGError):
+        dng.read_mosaic_dng(write_cfa(tmp_path / 'r.dng', d, dim=(4, 4),
+                                      pattern=(0, 1, 1, 2) * 4))
+
+
+def test_xtrans_pattern_is_self_similar_and_symmetric():
+    # the facts the tiling and the mirror rely on
+    x = dng.XTRANS
+    assert np.array_equal(np.roll(x, (3, 3), (0, 1)), x)
+    for k in (1, 4):          # symmetric about columns and rows 1 and 4
+        for d in (1, 2):
+            assert np.array_equal(x[:, (k - d) % 6], x[:, (k + d) % 6])
+            assert np.array_equal(x[(k - d) % 6], x[(k + d) % 6])
+
+
+@pytest.mark.parametrize('n', [6, 7, 8, 13, 50, 100])
+@pytest.mark.parametrize('off', range(6))
+def test_xtrans_mirror_keeps_the_phase(n, off):
+    m = denoise._XMirror(n, off)
+    i = np.arange(-70, n + 70)
+    j = m.at(i)
+    assert j.min() >= 0 and j.max() < n
+    assert np.array_equal(j[(i >= 0) & (i < n)], i[(i >= 0) & (i < n)])
+    # canonical colour of coordinate k (any row works along an axis of
+    # symmetry; use all rows via the canonical column/row)
+    c = dng.XTRANS
+    for row in range(6):
+        want = c[row][(i - off) % 6]        # asked for
+        got = c[row][(j - off) % 6]         # what the sample is
+        assert np.array_equal(want, got)
+
+
+def test_xtrans_tiling():
+    assert denoise.xtrans_tiling(1024, 96) == (1008, 96)
+    assert denoise.xtrans_tiling(512, 96) == (528, 96)
+    for tile in (1, 30, 100, 777, 1024, 2000):
+        for margin in (0, 1, 5, 24, 25, 96, 100):
+            t, m = denoise.xtrans_tiling(tile, margin)
+            assert t >= 48 and t % 48 == 0
+            assert m >= max(margin, 1) and (t + 2 * m) % 48 == 0
+
+
+def test_bilinear_demosaic_xtrans():
+    for dy, dx in ((0, 0), (1, 4), (5, 2)):
+        pat = xtrans_pattern(dy, dx)
+        flat = np.full((20, 26), 0.25, np.float32)
+        np.testing.assert_allclose(denoise.bilinear_demosaic(flat, pat),
+                                   0.25, atol=1e-6)
+        x = np.random.default_rng(4).random((20, 26), dtype=np.float32)
+        out = denoise.bilinear_demosaic(x, pat)
+        cm = denoise.cfa_map(pat, 20, 26)
+        for c in range(3):
+            assert np.allclose(out[..., c][cm == c], x[cm == c])
+        assert np.isfinite(out).all()
+
+
+def noisy_ramp(pat, h=640, w=800, a=0.004, b=2e-5, seed=1):
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w]
+    lvl = 0.02 + 0.7 * (xx / w) * (0.5 + 0.5 * yy / h)
+    gain = np.array([1.0, 0.7, 1.4])[denoise.cfa_map(pat, h, w)]
+    x = a * gain * rng.poisson(lvl / (a * gain)) \
+        + rng.normal(0, np.sqrt(b), lvl.shape)
+    return np.clip(x, 0, 0.97).astype(np.float32)
+
+
+@pytest.mark.parametrize('pat', [RGGB, xtrans_pattern(), xtrans_pattern(2, 5)],
+                         ids=['bayer', 'xtrans', 'xtrans-shifted'])
+def test_estimate_noise_recovers_a_known_model(pat):
+    x = noisy_ramp(pat)
+    a, b, info = denoise.estimate_noise(x, pat)
+    np.testing.assert_allclose(a, 0.004 * np.array([1.0, 0.7, 1.4]),
+                               rtol=0.25)
+    # (the intercept alone is poorly conditioned: check the variance the
+    # denoiser sees)
+    for level in (0.1, 0.5):
+        np.testing.assert_allclose(
+            a * level + b,
+            0.004 * np.array([1.0, 0.7, 1.4]) * level + 2e-5, rtol=0.25)
+    assert min(info['bins']) >= 5
+
+
+@pytest.mark.parametrize('dy,dx', [(0, 0), (1, 1), (2, 5), (4, 3), (5, 0)])
+@pytest.mark.parametrize('shape', [(100, 130), (97, 61), (6, 6), (7, 200)])
+def test_denoise_xtrans_pipeline_with_fake_network(tmp_path, dy, dx, shape):
+    h, w = shape
+    pat = xtrans_pattern(dy, dx)
+    cm = denoise.cfa_map(pat, h, w)
+    # each colour has its own flat level, so that what the network is given
+    # shows whether the tile is at the canonical phase
+    level = np.array([0.2, 0.4, 0.6])[cm]
+    d = np.round(level * 4000).astype(np.uint16)
+    r = read_xtrans(tmp_path, d, dy, dx, white=4000)
+    noise = (1e-3, 1e-5) * 3
+    opts = denoise.Options(tile=48, margin=24, noise=noise)
+    opts.model_file = str(tmp_path / 'm.onnx')
+    open(opts.model_file, 'wb').close()
+    canon = denoise.cfa_map(dng.XTRANS, 96, 96)
+    seen = []
+
+    def run(mosaic):
+        assert mosaic.dtype == np.float32 and mosaic.shape == (1, 1, 96, 96)
+        m = mosaic[0, 0]
+        for c in range(3):         # one value per colour: the canonical phase
+            assert np.ptp(m[canon == c]) < 1e-5
+        seen.append(1)
+        return np.repeat(mosaic, 3, axis=1)
+
+    run.state = {'prov': ['fake']}
+    res = denoise.denoise_dng(r, opts, run)
+    assert seen and res.rgb.shape == (h, w, 3) and np.isfinite(res.rgb).all()
+    # the sampled value of each pixel's own colour is reproduced
+    got = np.take_along_axis(res.rgb, cm[..., None], axis=2)[..., 0]
+    np.testing.assert_allclose(got, r.levels, atol=2e-4)
+    assert res.model == 'm.onnx'
+
+
+def test_xtrans_tile_checks():
+    x = np.full((60, 60), 0.3, np.float32)
+    pat = xtrans_pattern()
+    noise = (np.full(3, 1e-3), np.full(3, 1e-5))
+
+    def far(mosaic):
+        return np.repeat(mosaic, 3, axis=1) + 100.0
+
+    with pytest.raises(RuntimeError, match='stabilised units'):
+        denoise.denoise_mosaic(x, pat, *noise, far, 48, 24)
+
+    def wrong(mosaic):
+        return np.zeros((1, 3, 10, 10), np.float32)
+
+    with pytest.raises(RuntimeError, match='wanted'):
+        denoise.denoise_mosaic(x, pat, *noise, wrong, 48, 24)
+    with pytest.raises(ValueError, match='too small'):
+        denoise.denoise_mosaic(x[:4, :4], pat, *noise, far, 48, 24)
+
+
+def test_xtrans_models(tmp_path):
+    import config
+    assert set(config.XTRANS_DENOISE_MODELS) == set(config.DENOISE_MODELS)
+    names = {config.denoise_models(k)[t][0] for k in ('mosaic', 'xtrans',
+                                                       'linear')
+             for t in config.DENOISE_MODELS}
+    assert len(names) == 9
+    assert config.Config().get_denoise_model_file(
+        'large', 'xtrans').name == 'xtrans-best.onnx'
+    with pytest.raises(denoise.ModelMissing):
+        denoise.Options(model_file=str(tmp_path / 'none.onnx')).model_path(
+            'xtrans')

@@ -59,11 +59,11 @@ def run(opts, conf):
     try:
         raw = dng.read_dng(src)
         report(3)
-        run_ = denoise.make_run(o, raw.kind)
+        run_ = denoise.make_run(o, raw.model_kind)
     except (dng.DNGError, denoise.ModelMissing, ValueError) as e:
         sys.exit(f'error: {e}')
     h, w = raw.levels.shape if raw.kind == 'mosaic' else raw.rgb.shape[:2]
-    print(f'{raw.name} {w}x{h}  model {o.model_path(raw.kind).name}',
+    print(f'{raw.name} {w}x{h}  model {o.model_path(raw.model_kind).name}',
           file=sys.stderr)
     report(10)
 

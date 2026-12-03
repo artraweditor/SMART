@@ -1,10 +1,12 @@
-"""Raw-domain denoising of a Bayer mosaic with greycard's learned denoiser.
+"""Raw-domain denoising of a Bayer or X-Trans mosaic with greycard's learned
+denoisers.
 
 A port of the raw denoiser of greycard
 (https://github.com/jessolmstead/greycard, tools/denoise, GPL-3.0).  The
-network demosaics *and* denoises a Bayer mosaic; this module holds the code
-around it (noise estimation, variance-stabilising transform, tiling),
-plus the preview rendering and output writing used by SMART.
+networks demosaic *and* denoise a Bayer (2x2) or an X-Trans (6x6) mosaic;
+this module holds the code around them (noise estimation,
+variance-stabilising transform, tiling), plus the preview rendering and
+output writing used by SMART.
 
 Results are linear, camera-native RGB (black removed, divided by white; no
 white balance, no colour matrix) unless a white balance is requested.
@@ -57,11 +59,53 @@ CLIP = 0.98
 RESIDUAL_GAIN = 1.25
 
 
+def cfa_map(cfa, h, w):
+    """The colour index (0/1/2) of every sample of an HxW mosaic."""
+    cfa = np.asarray(cfa)
+    ph, pw = cfa.shape
+    return np.tile(cfa, (h // ph + 1, w // pw + 1))[:h, :w]
+
+
+def planar_weights(offsets):
+    """Weights, summing to one with zero first moments, that make a sum over
+    the sites at `offsets` ((dy, dx) pairs) exact on a plane (least sum of
+    squares), as greycard's `planar_weights`."""
+    a = np.array([[1.0, dy, dx] for dy, dx in offsets]).T       # 3 x N
+    lam = np.linalg.solve(a @ a.T, [1.0, 0.0, 0.0])
+    return a.T @ lam
+
+
+def _xtrans_residual(x, pat):
+    """Squared residual of every sample in the interior [2, n-2) against the
+    same-colour sites of its 5x5, weighted to be exact on a plane (on X-Trans
+    the sites of a colour sit at no one offset), each divided by its own
+    1 + sum w^2 and scaled to the Bayer's RESIDUAL_GAIN."""
+    h, w = x.shape
+    r2 = np.empty((h - 4, w - 4), np.float32)
+    for py in range(6):
+        for px in range(6):
+            c = pat[py, px]
+            offs = [(dy, dx) for dy in range(-2, 3) for dx in range(-2, 3)
+                    if (dy, dx) != (0, 0)
+                    and pat[(py + dy) % 6, (px + dx) % 6] == c]
+            wts = planar_weights(offs)
+            gain = 1.0 + float((wts * wts).sum())
+            y0, x0 = 2 + (py - 2) % 6, 2 + (px - 2) % 6
+            ys, xs = slice(y0, h - 2, 6), slice(x0, w - 2, 6)
+            r = x[ys, xs].copy()
+            for (dy, dx), wt in zip(offs, wts):
+                r -= np.float32(wt) * x[y0 + dy:h - 2 + dy:6,
+                                        x0 + dx:w - 2 + dx:6]
+            r2[y0 - 2::6, x0 - 2::6] = r * r * np.float32(RESIDUAL_GAIN / gain)
+    return r2
+
+
 def estimate_noise(x, rgb_idx):
     """Noise model var = a*level + b per RGB channel.
 
     `x`: float32 HxW, levels normalised to 0..1 (black removed), before white
-    balance. `rgb_idx`: 2x2 array of 0/1/2 (R/G/B) giving the CFA phase.
+    balance. `rgb_idx`: 2x2 (Bayer) or 6x6 (X-Trans) array of 0/1/2 (R/G/B)
+    giving the CFA phase.
     Returns (a[3], b[3], info) -- both greens share one fit, as in greycard.
     """
     h, w = x.shape
@@ -70,13 +114,19 @@ def estimate_noise(x, rgb_idx):
     info = {"blocks": [0, 0, 0], "bins": [0, 0, 0]}
     if w < BLOCK + 4 or h < BLOCK + 4:
         return a, b, info
+    pat = np.asarray(rgb_idx)
+    xtrans = pat.shape == (6, 6)
 
-    # Squared residual against the mean of the four same-colour neighbours
-    # two samples away; defined for the interior [2, n-2).
-    r = x[2:-2, 2:-2] - 0.25 * (
-        x[2:-2, :-4] + x[2:-2, 4:] + x[:-4, 2:-2] + x[4:, 2:-2]
-    )
-    r2 = (r * r).astype(np.float64)
+    # Squared residual against the same-colour neighbours; defined for the
+    # interior [2, n-2).  Bayer: the mean of the four neighbours two samples
+    # away.
+    if xtrans:
+        r2 = _xtrans_residual(x, pat)
+    else:
+        r = x[2:-2, 2:-2] - 0.25 * (
+            x[2:-2, :-4] + x[2:-2, 4:] + x[:-4, 2:-2] + x[4:, 2:-2]
+        )
+        r2 = (r * r).astype(np.float64)
 
     # Block grid: origins 2, 18, ... such that the block ends before n-2.
     nby = len(range(2, h - 2 - BLOCK + 1, BLOCK))
@@ -92,18 +142,24 @@ def estimate_noise(x, rgb_idx):
 
     vb, qb = blocks(v), blocks(q)
     clipped = (vb >= CLIP).any(axis=(1, 3))  # (nby, nbx)
-    # Block origins are even, so the colour of (y, x) in a block is
-    # rgb_idx[y & 1, x & 1].
-    cmap = np.tile(np.asarray(rgb_idx), (BLOCK // 2, BLOCK // 2))  # 16x16
+    if xtrans:
+        # The colour of a sample depends on the block: full-size masks.
+        cmap = blocks(cfa_map(np.roll(pat, (-2, -2), axis=(0, 1)),
+                              nby * BLOCK, nbx * BLOCK))
+    else:
+        # Block origins are even, so the colour of (y, x) in a block is
+        # rgb_idx[y & 1, x & 1].
+        cmap = np.tile(pat, (BLOCK // 2, BLOCK // 2))[None, :, None, :]
     for c in range(3):
-        m = (cmap == c)[None, :, None, :]
-        n = int(m.sum())
-        if n < MIN_SAMPLES:
+        m = cmap == c
+        n = np.broadcast_to(m.sum(axis=(1, 3)), (nby, nbx))
+        ok = (n >= MIN_SAMPLES) & ~clipped
+        if not ok.any():
             continue
-        mean = (vb * m).sum(axis=(1, 3)) / n
-        var = (qb * m).sum(axis=(1, 3)) / n / RESIDUAL_GAIN
-        keep = ~clipped
-        mean, var = mean[keep], var[keep]
+        nn = np.maximum(n, 1)
+        mean = (vb * m).sum(axis=(1, 3)) / nn
+        var = (qb * m).sum(axis=(1, 3)) / nn / RESIDUAL_GAIN
+        mean, var, nblk = mean[ok], var[ok], n[ok]
         info["blocks"][c] = int(mean.size)
         bin_ = np.minimum(
             (np.sqrt(np.maximum(mean, 0.0)) * BINS).astype(int), BINS - 1
@@ -115,10 +171,10 @@ def estimate_noise(x, rgb_idx):
             cnt = int(sel.sum())
             if cnt < MIN_BLOCKS_PER_BIN:
                 continue
-            bm, bv = mean[sel], var[sel]
+            bm, bv, bn = mean[sel], var[sel], nblk[sel]
             order = np.argsort(bv, kind="stable")[: max(cnt // 4, 2)]
-            qm, qv = bm[order].mean(), bv[order].mean()
-            bias = 1.0 - 1.271 * np.sqrt(2.0 / n)
+            qm, qv, qn = bm[order].mean(), bv[order].mean(), bn[order].mean()
+            bias = 1.0 - 1.271 * np.sqrt(2.0 / qn)
             qv /= max(bias, 0.5)
             wt = float(cnt)
             sw += wt
@@ -195,6 +251,41 @@ def tiling(tile, margin):
     return tile, margin
 
 
+XTRANS_STEP = 48   # period 6 x the network's 16: sides are whole steps
+
+
+def xtrans_tiling(tile, margin):
+    """The tile and margin an X-Trans frame is cut at: the tile to the
+    nearest whole number of XTRANS_STEPs (one at least), the margin up to a
+    multiple of half a step, so that every tile's side is whole steps and
+    every tile starts at the pattern's phase.  The defaults, 1024 and 96, give
+    1008 and 96: 1200 a side."""
+    half = XTRANS_STEP // 2
+    tile = max((tile + half) // XTRANS_STEP, 1) * XTRANS_STEP
+    margin = -(-max(margin, 1) // half) * half
+    return tile, margin
+
+
+class _XMirror:
+    """Reflection along one axis of `n` samples that keeps the X-Trans phase:
+    about the samples nearest each edge whose canonical coordinate is 1 mod 3
+    (the pattern is symmetric about its rows and columns 1 and 4), so that a
+    mirrored sample has the colour the pattern has where it was asked for.
+    `offset` is the position of the canonical origin; needs n >= 6."""
+
+    def __init__(self, n, offset):
+        self.n = n
+        self.lo = (offset + 1) % 3
+        self.hi = n - 1 - (n - 1 - self.lo) % 3
+
+    def at(self, i):
+        i = np.asarray(i)
+        span = self.hi - self.lo
+        j = np.mod(i - self.lo, 2 * span)
+        j = np.where(j > span, 2 * span - j, j)
+        return np.where((i >= 0) & (i < self.n), i, self.lo + j)
+
+
 def denoise_mosaic(
     x,
     rgb_idx,
@@ -214,6 +305,8 @@ def denoise_mosaic(
     h, w = x.shape
     if h < 4 or w < 4:
         raise ValueError(f"{w}x{h} is too small")
+    if np.asarray(rgb_idx).shape == (6, 6):
+        return denoise_xtrans(x, rgb_idx, a, b, run, tile, margin, progress)
     off = rggb_offset(rgb_idx)
     if off is None:
         raise ValueError(
@@ -264,13 +357,11 @@ def denoise_mosaic(
 def _check_plausible(packed, rgb, side, margin):
     """greycard's per-tile sanity check: finite, and not far from the input."""
     core = slice(margin, side - margin)
-    sub = rgb[:, core, core]
-    if not np.isfinite(sub).all():
-        raise RuntimeError("the network produced non-finite values")
     # Input value at each core sample, from its own phase's plane.
     s = side - 2 * margin
     inp = np.empty((s, s), np.float32)
     res = np.empty((s, s), np.float32)
+    sub = rgb[:, core, core]
     # margin is even, so core sample (yy, xx) has the phase of
     # (yy-margin, xx-margin).
     for p, (py, px) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
@@ -281,6 +372,14 @@ def _check_plausible(packed, rgb, side, margin):
         ]
         inp[py::2, px::2] = plane
         res[py::2, px::2] = sub[c][py::2, px::2]
+    _check_core(sub, inp, res)
+
+
+def _check_core(sub, inp, res):
+    """`sub`: the core of the network's answer (3 x s x s); `inp`: its input
+    at each core sample; `res`: the answer in each sample's own colour."""
+    if not np.isfinite(sub).all():
+        raise RuntimeError("the network produced non-finite values")
     mean = float(np.abs(res - inp).mean())
     bound = PLAUSIBLE + PLAUSIBLE_RANGE * float(inp.max() - inp.min())
     if mean > bound:
@@ -288,6 +387,78 @@ def _check_plausible(packed, rgb, side, margin):
             f"a tile whose answer sits {mean:.1f} stabilised units from its "
             "input"
         )
+
+
+def denoise_xtrans(
+    x,
+    cfa,
+    a,
+    b,
+    run,
+    tile=DEFAULT_TILE,
+    margin=DEFAULT_MARGIN,
+    progress=None,
+):
+    """Demosaic + denoise an X-Trans mosaic (see `denoise_mosaic`).
+
+    `run(mosaic)`: float32 [1,1,s,s] -> [1,3,s,s]: the mosaic at full
+    resolution, each sample stabilised by its own colour's noise model, sample
+    (0, 0) at the canonical phase (dng.XTRANS); s a multiple of 48.
+    """
+    h, w = x.shape
+    if h < 6 or w < 6:
+        raise ValueError(f"{w}x{h} is too small")
+    off = dng.xtrans_offset(cfa)
+    if off is None:
+        raise ValueError(
+            f"not an X-Trans pattern: {np.asarray(cfa).tolist()}")
+    dx, dy = off
+    tile, margin = xtrans_tiling(tile, margin)
+    side = tile + 2 * margin
+    vst = [Vst(a[c], b[c]) for c in range(3)]
+    # The stabiliser of each sample's colour, over a tile (side is a multiple
+    # of the period).
+    cmap = cfa_map(dng.XTRANS, side, side)
+    va = np.array([v.a for v in vst], np.float32)[cmap]
+    vs0 = np.array([v.s0 for v in vst], np.float32)[cmap]
+    mirror_y, mirror_x = _XMirror(h, dy), _XMirror(w, dx)
+
+    # Tiles start at the canonical phase: dy, dx and whole tiles from it.
+    ys_tiles = range(0 if dy == 0 else dy - 6, h, tile)
+    xs_tiles = range(0 if dx == 0 else dx - 6, w, tile)
+    total, done = len(ys_tiles) * len(xs_tiles), 0
+    out = np.zeros((h, w, 3), np.float32)
+    core = slice(margin, side - margin)
+    for oy in ys_tiles:
+        for ox in xs_tiles:
+            y_in, x_in = oy - margin, ox - margin
+            ys = mirror_y.at(y_in + np.arange(side))
+            xs = mirror_x.at(x_in + np.arange(side))
+            win = np.maximum(x[np.ix_(ys, xs)], 0.0)
+            stab = 2.0 * win / (np.sqrt(np.maximum(va * win + vs0 * vs0, 0.0))
+                                + vs0)
+            rgb = np.asarray(run(stab[None, None].astype(np.float32)))
+            if rgb.shape != (1, 3, side, side):
+                raise RuntimeError(
+                    f"network returned {rgb.shape}, "
+                    f"wanted (1, 3, {side}, {side})"
+                )
+            rgb = rgb[0]
+            sub = rgb[:, core, core]
+            _check_core(sub, stab[core, core],
+                        np.take_along_axis(sub, cmap[None, core, core],
+                                           axis=0)[0])
+            # Write the core: samples the margin does not cover.
+            y0, y1 = max(y_in + margin, 0), min(y_in + side - margin, h)
+            x0, x1 = max(x_in + margin, 0), min(x_in + side - margin, w)
+            if y0 < y1 and x0 < x1:
+                sl = (slice(y0 - y_in, y1 - y_in), slice(x0 - x_in, x1 - x_in))
+                for c in range(3):
+                    out[y0:y1, x0:x1, c] = vst[c].inverse_clean(rgb[c][sl])
+            done += 1
+            if progress:
+                progress(done, total)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +557,22 @@ def make_runner(model_path, provider="auto", verbose=False, fixed_side=None):
     return run
 
 
+def make_xtrans_runner(model_path, provider="auto", verbose=False,
+                       fixed_side=None):
+    """An X-Trans model: run(float32 [1,1,s,s]) -> float32 [1,3,s,s]."""
+    state, session_for = _ort_sessions(
+        model_path, provider, verbose,
+        {"h": fixed_side, "w": fixed_side} if fixed_side else {},
+        f"x{fixed_side}" if fixed_side else "xdyn")
+
+    def run(mosaic):
+        return _guarded(state, session_for,
+                        lambda s: s.run(["rgb"], {"mosaic": mosaic})[0])
+
+    run.state = state
+    return run
+
+
 def make_treenet_runner(model_path, provider="auto", verbose=False,
                         tile=TREENET_TILE):
     """A TreeNet model: run(float16 [1,3,T,T], float16 [1,1]) -> float16."""
@@ -436,7 +623,8 @@ class Options:
             margin=conf.denoise_margin, dng_bits=conf.denoise_dng_bits, **kw)
 
     def model_path(self, kind="mosaic"):
-        """The model file for this kind of DNG ('mosaic' or 'linear')."""
+        """The model file for this kind of DNG: 'mosaic' (Bayer), 'xtrans'
+        or 'linear'."""
         if self.model_file:
             path = Path(self.model_file)
         else:
@@ -454,10 +642,15 @@ class Options:
 
 def make_run(opts, kind="mosaic"):
     """The network as a callable (for `denoise_mosaic` or
-    `denoise_linear`) for this kind of DNG."""
+    `denoise_linear`) for this kind of DNG ('mosaic', 'xtrans' or
+    'linear')."""
     path = opts.model_path(kind)
     if kind == "linear":
         return make_treenet_runner(path, opts.provider, opts.verbose)
+    if kind == "xtrans":
+        tile, margin = xtrans_tiling(opts.tile, opts.margin)
+        return make_xtrans_runner(path, opts.provider, opts.verbose,
+                                  tile + 2 * margin)
     tile, margin = tiling(opts.tile, opts.margin)
     return make_runner(path, opts.provider, opts.verbose,
                        (tile + 2 * margin) // 2)
@@ -476,10 +669,10 @@ class Result:
 
 def denoise_dng(raw, opts, run=None, progress=None):
     """Denoise a `dng.MosaicDNG` or `dng.LinearDNG`; `run` is a cached
-    `make_run(opts, raw.kind)`."""
+    `make_run(opts, raw.model_kind)`."""
     if raw.kind == "linear":
         return denoise_linear_dng(raw, opts, run, progress)
-    tile, margin = tiling(opts.tile, opts.margin)
+    kind = raw.model_kind
     # The network works on white balanced data, so that the channels of a
     # neutral are roughly equal (it is much worse on dark, strongly
     # colour-cast areas otherwise: the noise of the weak channels gets
@@ -490,7 +683,7 @@ def denoise_dng(raw, opts, run=None, progress=None):
     gains = raw.gains.astype(np.float32)
     clip = float(gains.min())
     h, w = raw.levels.shape
-    gmap = gains[np.tile(np.asarray(raw.cfa), (h // 2 + 1, w // 2 + 1))[:h, :w]]
+    gmap = gains[cfa_map(raw.cfa, h, w)]
     x = np.minimum(raw.levels * gmap, clip) / clip
     del gmap
     if opts.noise:
@@ -504,11 +697,12 @@ def denoise_dng(raw, opts, run=None, progress=None):
             print(f"noise a={a.tolist()} b={b.tolist()} {ninfo}",
                   file=sys.stderr)
     if run is None:
-        run = make_run(opts, raw.kind)
-    rgb = denoise_mosaic(x, raw.cfa, a, b, run, tile, margin, progress)
+        run = make_run(opts, kind)
+    rgb = denoise_mosaic(x, raw.cfa, a, b, run, opts.tile, opts.margin,
+                         progress)
     rgb = rgb * (clip / gains)
     return Result(rgb, a.tolist(), b.tolist(),
-                  opts.model_path().name, run.state["prov"][0])
+                  opts.model_path(kind).name, run.state["prov"][0])
 
 
 # ---------------------------------------------------------------------------
@@ -592,11 +786,26 @@ _K_G = np.array([[0, 1, 0], [1, 4, 1], [0, 1, 0]], np.float32) / 4
 
 
 def bilinear_demosaic(x, cfa):
-    """Plain bilinear demosaicing of a Bayer mosaic (any 2x2 phase):
-    float32 HxW -> HxWx3 (camera RGB)."""
+    """Plain bilinear demosaicing of a Bayer mosaic (any 2x2 phase) or an
+    X-Trans one (the mean of the colour's samples in the 3x3, all colours
+    being in every 3x3): float32 HxW -> HxWx3 (camera RGB)."""
     h, w = x.shape
-    cmap = np.tile(np.asarray(cfa), (h // 2 + 1, w // 2 + 1))[:h, :w]
+    cmap = cfa_map(cfa, h, w)
     out = np.empty((h, w, 3), np.float32)
+    if np.asarray(cfa).shape == (6, 6):
+        for c in range(3):
+            m = (cmap == c).astype(np.float32)
+            xm = x * m
+            num, den = xm, m
+            for size in (3, 5):
+                # a 3x3 holds every colour, except at the corners of the
+                # image, where mirroring repeats sites: use the 5x5 there
+                num = ndimage.uniform_filter(xm, size, mode="mirror")
+                den = ndimage.uniform_filter(m, size, mode="mirror")
+                if (den > 0).all():
+                    break
+            out[..., c] = np.where(m > 0, x, num / np.maximum(den, 1e-9))
+        return out
     for c in range(3):
         k = _K_G if c == 1 else _K_RB
         out[..., c] = ndimage.convolve(np.where(cmap == c, x, 0.0), k,

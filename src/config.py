@@ -27,7 +27,7 @@ def resource_dir():
 # sha256), (decoder file name, url, size, sha256)).
 # The files are in https://huggingface.co/agriggio/smart-onnx-models (pinned to
 # a commit).
-_HF_URL = 'https://huggingface.co/agriggio/smart-onnx-models/resolve/4272f336b52488f5e73a7b602a03994019f5e039/'
+_HF_URL = 'https://huggingface.co/agriggio/smart-onnx-models/resolve/147fac7377264ca3a8942e681b8016a74d7d93bf/'
 _SAM2_URL = _HF_URL
 def _sam2(q, esize=None, esha=None, dsize=None, dsha=None):
     def f(kind, size, sha):
@@ -102,6 +102,22 @@ LINEAR_DENOISE_MODELS = {
         '0074e2f7bec359c613305811c2c4e7123f738010fb3a98ce67044c48ecfc0129'),
 }
 
+# greycard's X-Trans networks (GPL-3.0, copied from
+# https://huggingface.co/jessolmstead/greycard-denoise), the counterparts of
+# DENOISE_MODELS for 6x6 mosaics (fast = small, balanced = medium,
+# best = large): tier -> (file name, url, size, sha256)
+XTRANS_DENOISE_MODELS = {
+    'small': ('xtrans-fast.onnx', _HF_URL + 'xtrans-fast.onnx',
+              4_959_937,
+              'ee4100d7899ee523b73b4c1dcc874455d088969ef04484f3c6f7b3fd34a0138f'),
+    'medium': ('xtrans-balanced.onnx', _HF_URL + 'xtrans-balanced.onnx',
+               9_071_315,
+               '4e171a34abda0cfd2db683138e8b459b9ce3227b2ab494a361a4cf10cb271ed5'),
+    'large': ('xtrans-best.onnx', _HF_URL + 'xtrans-best.onnx',
+              20_345_043,
+              '3b483e25841561db314c9f864df3c6179271a9c278f18bdf83e25d9ac02654f0'),
+}
+
 # Real-ESRGAN (BSD-3-Clause) upscaling networks for --mode upscale, exported to
 # ONNX by SceneWorks (https://huggingface.co/SceneWorks/real-esrgan-onnx,
 # pinned to a commit): scale -> (file name, url, size, sha256)
@@ -117,8 +133,10 @@ UPSCALE_MODELS = {
 
 
 def denoise_models(kind):
-    """The model registry for a kind of DNG: 'mosaic' or 'linear'."""
-    return LINEAR_DENOISE_MODELS if kind == 'linear' else DENOISE_MODELS
+    """The model registry for a kind of DNG: 'mosaic' (Bayer), 'xtrans' or
+    'linear'."""
+    return {'linear': LINEAR_DENOISE_MODELS,
+            'xtrans': XTRANS_DENOISE_MODELS}.get(kind, DENOISE_MODELS)
 
 
 @dataclasses.dataclass

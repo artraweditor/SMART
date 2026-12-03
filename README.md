@@ -55,7 +55,7 @@ which creates the SAM2 models (see `tools/requirements-export.txt`).
 The AI healing and the AI denoising code are ported from
 [greycard](https://github.com/jessolmstead/greycard) (GPL-3.0). 
 The LaMa model used for AI healing is released under the Apache-2.0 license. 
-The denoising models for mosaiced DNGs are
+The denoising models for mosaiced DNGs (Bayer and X-Trans) are
 [those released by the greycard author](https://huggingface.co/jessolmstead/greycard-denoise).
 For linear DNGs, the TreeNet models of
 [RawForge](https://github.com/rymuelle/RawForge) (MIT) are used, as
@@ -183,10 +183,11 @@ their bit depth.
 `ART-cli --raw-preprocess=demosaic`, so that ART does the raw preprocessing
 (dead pixels, flat field, white balance baking, ...). It must be
 uncompressed, 16-bit integer or 32-bit float, and either a mosaic with one
-sample per pixel (Bayer pattern; X-Trans is not supported) or a linear image
+sample per pixel (Bayer or Fujifilm X-Trans pattern) or a linear image
 with three samples per pixel. The model choices (`small`, `medium`, `large`)
-are the same for both: the greycard denoiser (which demosaics and denoises
-at once) is used for mosaics, and TreeNet for linear files.
+are the same for all: the greycard denoiser (which demosaics and denoises
+at once; it has separate networks for Bayer and for X-Trans mosaics, picked
+from the file) is used for mosaics, and TreeNet for linear files.
 
 The black level (with its repeat pattern and the per-row and per-column
 deltas) is subtracted and the result is divided by `WhiteLevel` minus black,

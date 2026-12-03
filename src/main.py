@@ -154,8 +154,8 @@ def download_denoise_model(conf, which):
     if which == 'config':
         which = conf.denoise_model
     for tier in (config.DENOISE_MODELS if which == 'all' else [which]):
-        # the networks for mosaiced and for linear DNGs
-        for kind in ('mosaic', 'linear'):
+        # the networks for Bayer, X-Trans and linear DNGs
+        for kind in ('mosaic', 'xtrans', 'linear'):
             name, url, size, sha = config.denoise_models(kind)[tier]
             download(url, conf.get_denoise_model_file(tier, kind), size, sha)
 
